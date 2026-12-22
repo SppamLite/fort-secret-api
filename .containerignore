@@ -1,0 +1,8 @@
+*
+!Containerfile
+!go.mod
+
+!main.go
+!config.go
+!main_test.go
+!.env.example

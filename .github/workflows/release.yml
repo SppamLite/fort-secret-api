@@ -1,0 +1,97 @@
+name: Build and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/sppamlite/fort-secret-api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ENGINE: docker
+      BUILD_FLAGS: --provenance=false --sbom=false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      binary_bytes: ${{ steps.push.outputs.binary_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test
+        run: make test
+
+      - name: Check release inputs and build image
+        shell: bash
+        run: |
+          grep -Fq "$IMAGE@sha256:<release-digest>" compose.yaml
+          awk 'toupper($1) == "FROM" { base = ($2 ~ /^--platform=/ ? $3 : $2) } END { exit (base != "scratch") }' Containerfile
+          make smoke IMAGE="$IMAGE:$GITHUB_SHA"
+
+      - name: Publish latest or a version tag
+        if: github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch
+        id: push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=latest
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$GITHUB_REF_NAME
+            cid=$(docker create "$IMAGE:$GITHUB_SHA")
+            trap 'docker rm "$cid" >/dev/null' EXIT
+            docker cp "$cid:/api" "$RUNNER_TEMP/api"
+            echo "binary_bytes=$(stat -c %s "$RUNNER_TEMP/api")" >> "$GITHUB_OUTPUT"
+          fi
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$tag"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$tag" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+      BINARY_BYTES: ${{ needs.build.outputs.binary_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify anonymous pull and measure compressed layers
+        shell: bash
+        run: |
+          export DOCKER_CONFIG=$(mktemp -d)
+          docker pull --platform linux/amd64 "$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > manifest.json
+          bytes=$(jq -er '[.layers[].size] | add | select(. > 0)' manifest.json)
+          printf 'Image: `%s@%s`\n\nCompressed layers: %s bytes\n\n`/api`: %s bytes\n' \
+            "$IMAGE" "$DIGEST" "$bytes" "$BINARY_BYTES" > notes.md
+
+      - name: Attach pinned Compose file to the tag release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sed -i "s/sha256:<release-digest>/$DIGEST/g" compose.yaml
+          grep -Fq "$IMAGE@$DIGEST" compose.yaml
+          gh release create "$GITHUB_REF_NAME" compose.yaml --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md

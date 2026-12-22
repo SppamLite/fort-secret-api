@@ -1,0 +1,13 @@
+.env*
+!.env.example
+data/
+*.fort.json
+*.private
+*.key
+*.pem
+*.age
+*.agekey
+keys.txt
+id_*
+/api
+/fort-secret-api*
